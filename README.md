@@ -4,8 +4,9 @@ Genome-scale metabolic modeling of Shiga toxin-producing *Escherichia coli* (STE
 strains. The pipeline has two branches that share an assembly and an annotation:
 
 - a **model branch** that reconstructs a metabolic model for each strain (CarveMe),
-  runs flux balance analysis (COBRApy) and checks the predicted growth against measured
-  Biolog phenotypes;
+  runs flux balance analysis (COBRApy), checks the predicted growth against measured
+  Biolog phenotypes, and tests which pathway steps the growth on glyoxylate and
+  rhamnose depends on;
 - a **scan branch** that scans a genome's annotated proteins against the *E. coli* K-12
   iML1515 metabolic gene set for missing or disrupted metabolic genes, works out which
   reactions those genes affect, and tests the effect in the strain models. It needs only
@@ -35,6 +36,7 @@ flowchart TD
     gap --> fba0["fba_media_test<br/>fba_biolog_compare"]
     gap --> cur["curate_model<br/>curated.xml"]
     cur --> fba1["fba_media_test_curated<br/>fba_biolog_compare_curated"]
+    cur --> pko["pathway_knockouts<br/>glyoxylate and rhamnose"]
     opc["operon_gene_check<br/>rha and glc genes"]
   end
 
@@ -74,6 +76,10 @@ flowchart TD
 - **Model branch**: Bakta proteins -> CarveMe draft -> gap-fill on generic media ->
   curation (glyoxylate transport) -> FBA on single carbon sources, compared with Biolog
   before and after curation. The `summary_report` PDF is built from these results.
+  `pathway_knockouts` also starts from the curated model: it switches off sets of
+  reactions in the glyoxylate, rhamnose and glc/rha-operon pathways, one set at a time,
+  and records the growth on glucose, glyoxylate and rhamnose. Its table is not yet part
+  of the PDF.
 - **Scan branch**: Bakta proteins and the iML1515 reference -> reciprocal-best-hit ortholog
   map -> intact / disrupted / absent call for each of 1513 iML1515 metabolic genes.
   `glc_locus_check` searches the assembly directly for the rha/glc operon genes.
@@ -98,6 +104,7 @@ flowchart TD
 | Locus check | `glc_locus_check` | DIAMOND on six-frame translation (`scripts/locus_check.py`) | `annotation/{sample}/{sample}.glc_locus_check.tsv`, `.glc_neighbourhood.tsv` |
 | Curation | `curate_model` | COBRApy (`scripts/curate_model.py`) | `{sample}.curated.xml` |
 | Curated FBA | `fba_media_test_curated`, `fba_biolog_compare_curated` | as above | `*_curated.tsv` |
+| Pathway knockouts | `pathway_knockouts` | COBRApy (`scripts/pathway_knockouts.py`) | `{sample}.pathway_knockouts.tsv` |
 | Knockouts | `knockout_flagged_genes` | COBRApy (`scripts/knockout_flagged_genes.py`) | `{sample}.knockout_single.tsv`, `.knockout_combined.tsv`, `.knockout_combined.xml` |
 | Knockout cross-check | `knockout_crosscheck` | COBRApy (`scripts/knockout_crosscheck.py`) | `{sample}.knockout_crosscheck.tsv` |
 | Candidate table | `candidate_table` | `scripts/candidate_table.py` | `models/cross_strain/candidate_table.tsv` |
@@ -195,8 +202,8 @@ Do these on the login node.
    ```
    This writes 1513 reference proteins (the spontaneous-reaction pseudo-gene and genes
    without a protein in the feature table are excluded, with the reason recorded in the
-   table). The `ortholog_map`, `metabolic_gene_scan` and knockout rules read these files and
-   `files/iML1515.json.gz`.
+   table). The `ortholog_map`, `metabolic_gene_scan`, knockout and `pathway_knockouts`
+   rules read these files and `files/iML1515.json.gz`.
 
 ## Configuration
 
@@ -233,9 +240,10 @@ Snakemake runs on the login node as a light driver and submits each job to Slurm
 **Note on the Snakefile state.** Only the read-processing rules (`sra_to_fastq`,
 `fastp_trim`, `spades_assembly`) and their `rule all` targets are commented out. Every
 rule from `busco_qc` through `summary_report` is active, and `rule all` targets
-everything up to the per-strain PDF and the candidate table. To start from reads,
-uncomment those three rules and the matching targets in `rule all`. Any script a rule
-calls is declared as an `input:`, so editing a script triggers a rerun automatically.
+everything up to the per-strain PDF, the pathway knockout tables and the candidate
+table. To start from reads, uncomment those three rules and the matching targets in
+`rule all`. Any script a rule calls is declared as an `input:`, so editing a script
+triggers a rerun automatically.
 
 Logs are written to `PRJNA559322/logs/` (per-rule logs under `{sample}/`, Slurm
 stdout/stderr under `{rule}/`).
@@ -331,6 +339,11 @@ paralog's hit is not mistaken for the gene itself.
 - Knockouts are reaction-level, using the iML1515 gene rules, and use no gap-filling
   afterwards. The `effect` label in `knockout_single.tsv` marks any growth change above
   1e-6; the candidate table applies a 1% relative threshold.
+- `pathway_knockouts` sets the bounds of the chosen reactions to zero (39 sets, three
+  substrates, plus four baseline rows, 121 rows per strain). Because `GLXt2r` has no gene
+  rule, no gene loss can remove it, and regulators such as *rhaS*, *rhaR* and *rhaM* are
+  not in iML1515, so their loss cannot change the model. Its `effect` label also uses the
+  raw 1e-6 change rather than the 1% rule.
 
 ## References
 
