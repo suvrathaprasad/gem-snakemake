@@ -56,7 +56,8 @@ rule all:
         expand(f"{MODEL_DIR}/{{sample}}/{{sample}}.knockout_combined.tsv", sample=BOTH_SAMPLES),
         expand(f"{MODEL_DIR}/{{sample}}/{{sample}}.knockout_crosscheck.tsv", sample=BOTH_SAMPLES),
         expand(f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.glc_locus_check.tsv", sample=SCAN_SAMPLES),
-        [f"{MODEL_DIR}/cross_strain/candidate_table.tsv"] if BOTH_SAMPLES else []
+        [f"{MODEL_DIR}/cross_strain/candidate_table.tsv"] if BOTH_SAMPLES else [],
+	expand(f"{MODEL_DIR}/{{sample}}/{{sample}}.pathway_knockouts.tsv", sample=MODEL_SAMPLES),
 
 
 # convert sra to fastq
@@ -637,6 +638,37 @@ rule knockout_crosscheck:
             > {log} 2>&1
         """
 
+# Strict pathway knockouts on the curated model: which reactions the FBA growth
+# on glucose / glyoxylate / rhamnose depends on, incl. the glc and rha operons.
+rule pathway_knockouts:
+	input:
+		model=f"{MODEL_DIR}/{{sample}}/{{sample}}.curated.xml",
+		iml1515="files/iML1515.json.gz",
+		operon_genes="files/rha_glc_genes.faa",
+		script="scripts/pathway_knockouts.py",
+		media_script="scripts/fba_media_test.py",           # imported
+		knockout_scrip="scripts/knockout_flagged_genes.py", # imported
+	output:
+		results=f"{MODEL_DIR}/{{sample}}/{{sample}}.pathway_knockouts.tsv",
+	conda:
+		"envs/cobra.yaml"
+	threads: 1
+	resources:
+		mem_mb=4000,
+		runtime="30m",
+		partition="medium",
+	log:
+		f"{LOGS_DIR}/{{sample}}/{{sample}}.pathway_knockouts.tsv",
+	shell:
+		"""
+		python {input.script} \
+			--model {input.model} \
+			--iml1515-json {input.iml1515} \
+			--operon-genes {input.operon_genes} \
+			-o {output.results} \
+			> {log} 2>&1
+		"""
+
 # It runs once for all strains in BOTH_SAMPLES (the accession file), so with
 # pruns_SRR.txt it merges all three strains into one table. Column headers use
 # the LaborIDs from the strain map (13E0634_call, ...).
@@ -663,7 +695,7 @@ rule candidate_table:
     threads: 1
     resources:
         mem_mb=1000,
-        runtime="5m",
+        runtime="2h",
         partition="medium",
     log:
         f"{LOGS_DIR}/cross_strain/candidate_table.log",
