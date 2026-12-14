@@ -12,8 +12,13 @@ strains. The pipeline has two branches that share an assembly and an annotation:
   reactions those genes affect, and tests the effect in the strain models. It needs only
   an assembly and its annotation, so it can be used on strains without phenotype data.
 
-This is a **pilot pipeline**. It writes a per-strain PDF summary and a cross-strain table of
-candidate genes.
+The final output for experimentalists is `candidate_gene_list.tsv`: the metabolic genes
+that are missing or disrupted in at least half of the usable strains of a project. The
+pipeline writes a per-strain PDF summary for the strains in the model branch and a
+cross-strain table of candidate genes for the strains in the scan branch.
+It was developed on 28 STEC strains and is meant to be run on other sets of strains.
+The scan branch is the supported pipeline; the model branch is frozen and is kept as a
+record of the pilot.
 
 - Source data: BioProject [PRJNA559322](https://www.ncbi.nlm.nih.gov/bioproject/PRJNA559322)
 - Phenotype data and strain classification: Barth et al. 2020, *Toxins* 12(6):414
@@ -43,6 +48,7 @@ flowchart TD
   subgraph SCAN["Scan branch: scan_samples"]
     orth["ortholog_map<br/>reciprocal best hit"] --> scan["metabolic_gene_scan"]
     locus["glc_locus_check<br/>assembly-level search"]
+    gl["candidate_gene_list<br/>common genes, BUSCO-gated"]
   end
 
   subgraph JOIN["Strains in both branches"]
@@ -65,6 +71,8 @@ flowchart TD
   scan --> ko
   scan --> cand
   locus --> cand
+  scan --> gl
+  busco --> gl
   busco --> rep
   bakta --> rep
   fba0 --> rep
@@ -83,6 +91,9 @@ flowchart TD
 - **Scan branch**: Bakta proteins and the iML1515 reference -> reciprocal-best-hit ortholog
   map -> intact / disrupted / absent call for each of 1513 iML1515 metabolic genes.
   `glc_locus_check` searches the assembly directly for the rha/glc operon genes.
+  `candidate_gene_list` then pools the scan tables of all strains that pass a BUSCO
+  completeness cut-off and keeps the genes flagged (absent or disrupted) in at least a
+  set fraction of them. It needs no model, so it also works with `model_samples: []`.
 - **Join**: for strains in both branches, the flagged genes are knocked out of the curated
   model (via the iML1515 gene-protein-reaction rules), checked a second way with the
   strain's own locus tags, and merged with the scan results into `candidate_table.tsv`.
@@ -108,6 +119,7 @@ flowchart TD
 | Knockouts | `knockout_flagged_genes` | COBRApy (`scripts/knockout_flagged_genes.py`) | `{sample}.knockout_single.tsv`, `.knockout_combined.tsv`, `.knockout_combined.xml` |
 | Knockout cross-check | `knockout_crosscheck` | COBRApy (`scripts/knockout_crosscheck.py`) | `{sample}.knockout_crosscheck.tsv` |
 | Candidate table | `candidate_table` | `scripts/candidate_table.py` | `models/cross_strain/candidate_table.tsv` |
+| Final gene list | `candidate_gene_list` | `scripts/candidate_gene_list.py` | `models/cross_strain/candidate_gene_list.tsv`, `models/cross_strain/strain_qc.tsv` |
 | Report | `summary_report` | matplotlib, reportlab | `models/{sample}/{sample}.summary_report.pdf` |
 
 `sra_to_fastq`, `fastp_trim` and `spades_assembly` were superseded in this work by
@@ -207,22 +219,35 @@ Do these on the login node.
 
 ## Configuration
 
-- `config.yaml`: paths for each stage, `accessions_file` (one SRR per line),
+- `config.yaml`: paths for each stage, `accessions_file` (one sample name per line; an SRR number in the pilot),
   `baktadb`, `biolog_data`.
-- **Branch selection** (optional): `model_samples` and `scan_samples` are lists of SRRs
-  taken from the accession file. A strain in `model_samples` goes through the model
+- **Branch selection** (optional): `model_samples` and `scan_samples` are lists of sample
+  names taken from the accession file. A strain in `model_samples` goes through the model
   branch, a strain in `scan_samples` through the scan branch; leave a key out to use all
   strains for that branch. Assembly QC and annotation run for every strain in the
   accession file. Knockouts and the candidate table run only for strains in both lists.
-  Every SRR listed must be in the accession file, or the workflow stops at start-up.
+  Every sample listed must be in the accession file, or the workflow stops at start-up.
   ```yaml
   model_samples: [SRR9972676, SRR9972681, SRR9972673]
   scan_samples:  [SRR9972676, SRR9972681, SRR9972673]
   ```
+- **Final gene list** (optional): `min_busco_complete` (default 90) is the BUSCO
+  completeness (%) a strain needs to be included; strains below it are listed in
+  `strain_qc.tsv` and left out of all counts. `min_strain_fraction` (default 0.5) is the
+  fraction of the included strains in which a gene must be flagged to be kept. The run
+  stops if fewer than two strains pass or a BUSCO summary is missing. Columns of
+  `candidate_gene_list.tsv`: gene, symbol, subsystems, iML1515 reactions, number and
+  fraction of strains flagged, absent and disrupted counts, `n_clear_calls` (strains with
+  a high-confidence, non-truncated call), `in_all_strains`, and the names of the flagged
+  strains. Genes flagged in every strain are usually differences between the reference and
+  the whole group, not strain-specific findings.
+- **Scan only** (no model branch): set `model_samples: []`. The strain map file is still
+  read at start-up; a header-only file is enough, and strains without a row keep their
+  sample name.
 - Strain map: `strain_id_map` in `config.yaml` points to `files/strain_id_map_pruns.tsv`,
-  a tab-separated file with a header line and then `SRR` and `LaborID` (the strain name
+  a tab-separated file with a header line and then sample name (`SRR`) and `LaborID` (the strain name
   used in the Biolog table), one row per strain. Add a row for every strain you run, and
-  list its SRR in the file named by `accessions_file`.
+  list its sample name in the file named by `accessions_file`.
 - Slurm: set `partition=` in each rule's `resources:` block in the `Snakefile`, and the
   defaults in `workflow/profiles/slurm/config.yaml`. Add `--account=...` to the
   `sbatch` template there if your cluster needs one.
@@ -240,15 +265,104 @@ Snakemake runs on the login node as a light driver and submits each job to Slurm
 **Note on the Snakefile state.** Only the read-processing rules (`sra_to_fastq`,
 `fastp_trim`, `spades_assembly`) and their `rule all` targets are commented out. Every
 rule from `busco_qc` through `summary_report` is active, and `rule all` targets
-everything up to the per-strain PDF, the pathway knockout tables and the candidate
-table. To start from reads, uncomment those three rules and the matching targets in
-`rule all`. Any script a rule calls is declared as an `input:`, so editing a script
+everything up to the per-strain PDF, the pathway knockout tables, the candidate
+table and the final gene list. To start from reads, uncomment those three rules and the
+matching targets in `rule all`. Any script a rule calls is declared as an `input:`, so editing a script
 triggers a rerun automatically.
 
 Logs are written to `PRJNA559322/logs/` (per-rule logs under `{sample}/`, Slurm
 stdout/stderr under `{rule}/`).
 
-## What it found (3 strains)
+## Running the scan branch on another project
+
+To get a `candidate_gene_list.tsv` for another set of *E. coli* strains, only the scan
+branch is run. Make a copy of the repository for the project and change the following.
+
+**Inputs**
+
+1. Put one assembly per strain at `{assembly_dir}/{sample}/contigs.fasta`. The sample name
+   is only a label and does not have to be an SRR number. It must be unique, identical in
+   the accession file, the assembly folder name and `scan_samples`, and made of letters,
+   digits, underscores and hyphens only (no spaces, tabs, slashes or dots). Use the lab's
+   own strain IDs where possible: the name appears in the output tables
+   (`strains_flagged` in `candidate_gene_list.tsv`, `strain_qc.tsv`).
+2. Write the sample names, one per line, into a new accession file.
+3. Strain map: the file named by `strain_id_map` must exist and have a header line.
+   Strains without a row keep their sample name, so a file with only the header line is
+   enough. To show a different name in the output tables than the sample name, add a row
+   with two tab-separated columns (sample name, display name).
+4. Do the one-time setup above (steps 3 to 6). Step 1 (Biolog table) and the read-based
+   rules are not needed, but the `biolog_data` key must still be present in `config.yaml`.
+
+**`config.yaml`**
+
+```yaml
+accessions_file: "PROJECT/samples.txt"
+assembly_dir:    "PROJECT/assembly"
+annotation_dir:  "PROJECT/annotation"
+model_dir:       "PROJECT/models"
+logs_dir:        "PROJECT/logs"
+tmp_dir:         "PROJECT/tmp"
+sra_dir:         "PROJECT/sra"        # keys are read at start-up, folders stay empty
+fastq_dir:       "PROJECT/fastq"
+trimmed_dir:     "PROJECT/trimmed"
+model_samples: []                     # no model branch
+scan_samples:  [SAMPLE1, SAMPLE2]     # or leave the key out to use every sample
+min_busco_complete: 90                # strains below this are left out of the list
+min_strain_fraction: 0.5              # a gene is kept if flagged in this fraction
+strain_id_map:  "PROJECT/strain_map.tsv"   # header line only is enough
+```
+
+Use a separate output folder for each project, so that results are not mixed.
+
+**`Snakefile`** (the edits that make the knockouts and the candidate table run on the
+scan strains alone, with the CarveMe gap-filled model and without Biolog data)
+
+1. Run the knockouts for every scan strain. Change
+   `BOTH_SAMPLES  = [s for s in MODEL_SAMPLES if s in SCAN_SAMPLES]` to
+   `BOTH_SAMPLES  = SCAN_SAMPLES`.
+2. In the rules `knockout_flagged_genes` and `knockout_crosscheck`, change
+   `model=f"{MODEL_DIR}/{{sample}}/{{sample}}.curated.xml"` to
+   `model=f"{MODEL_DIR}/{{sample}}/{{sample}}.gapfilled.xml"`.
+3. In the rule `candidate_table`, change both `STRAIN_ID[s]` to `STRAIN_ID.get(s, s)`.
+
+The rules `curate_model`, the Biolog comparison, `pathway_knockouts` and the PDF report
+then do not run, and `carveme_draft` and `carveme_gapfill` are built for each scan strain
+because the knockouts need them. Rules and `rule all` lines for `candidate_gene_list`
+(and the `min_busco_complete` and `min_strain_fraction` keys above) must be present;
+they are in the repository.
+
+**Check before the real run**
+
+```bash
+snakemake --profile workflow/profiles/slurm -n
+```
+
+For the real run, add `--keep-going`, so that a failing knockout job for one strain (the
+knockout step stops if the model does not grow on glucose) does not stop
+`candidate_gene_list`, which does not depend on the knockouts:
+
+```bash
+snakemake --profile workflow/profiles/slurm --keep-going
+```
+
+The dry run should list `busco_qc`, `bakta_annotate`, `ortholog_map`,
+`metabolic_gene_scan`, `glc_locus_check`, `carveme_draft`, `carveme_gapfill`,
+`knockout_flagged_genes`, `knockout_crosscheck`, `candidate_table` and
+`candidate_gene_list`, and none of `curate_model`, `fba_biolog_compare` or
+`summary_report`.
+
+**Reading the output.** `{model_dir}/cross_strain/candidate_gene_list.tsv` is the list;
+`strain_qc.tsv` beside it shows which strains passed the BUSCO cut-off. The knockout
+growth columns use glucose and rhamnose only: the gap-filled model has no glyoxylate
+exchange, so the glyoxylate columns carry no information. The knockout step stops if the
+model does not grow on glucose.
+
+## Pilot results (3 out of 28 strains)
+
+These three strains were the first set run and are shown as a worked example. The pipeline
+was later run on all 28 strains of the BioProject to test it end to end; the cross-strain
+gene list that step produces is the intended output (see above).
 
 Strains: 13E0634 (persistent colonizer), 12E0115 (unknown), 13E0659 (sporadic).
 
@@ -316,8 +430,12 @@ paralog's hit is not mistaken for the gene itself.
 
 ## Caveats
 
-- Pilot scope: three strains and two modelled substrates; the Biolog table covers 28
-  strains and 380 substrates.
+- The final gene list counts a gene as flagged when the scan calls it absent or
+  disrupted, so it carries the scan's limits (K-12 reference only, heuristic thresholds,
+  truncations that may be assembly artefacts). It is a list of places to look, not proof
+  of a phenotype.
+- The pilot results above come from three strains and two modelled substrates; the Biolog
+  table covers 28 strains and 380 substrates.
 - CarveMe's `carve` and `gapfill` support CPLEX, Gurobi or SCIP, **not GLPK**. SCIP is
   used here; the COBRApy stages use GLPK.
 - The single-carbon-source FBA medium leaves CO2 open for uptake. Real cells fix a small
