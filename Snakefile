@@ -58,6 +58,7 @@ rule all:
         expand(f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.glc_locus_check.tsv", sample=SCAN_SAMPLES),
         [f"{MODEL_DIR}/cross_strain/candidate_table.tsv"] if BOTH_SAMPLES else [],
 	expand(f"{MODEL_DIR}/{{sample}}/{{sample}}.pathway_knockouts.tsv", sample=MODEL_SAMPLES),
+	[f"{MODEL_DIR}/cross_strain/candidate_gene_list.tsv"] if SCAN_SAMPLES else [],
 
 
 # convert sra to fastq
@@ -658,7 +659,7 @@ rule pathway_knockouts:
 		runtime="30m",
 		partition="medium",
 	log:
-		f"{LOGS_DIR}/{{sample}}/{{sample}}.pathway_knockouts.tsv",
+		f"{LOGS_DIR}/{{sample}}/{{sample}}.pathway_knockouts.log",
 	shell:
 		"""
 		python {input.script} \
@@ -705,6 +706,44 @@ rule candidate_table:
         python {input.script} {params.strains} {params.locus} \
             --growth-threshold {params.threshold} \
             --out {output.table} \
+            > {log} 2>&1
+        """
+
+# Final cross-strain deliverable candidate gene list
+rule candidate_gene_list:
+    input:
+        scan=expand(f"{ANNOTATION_DIR}/{{sample}}/{{sample}}.metabolic_gene_scan.tsv", sample=SCAN_SAMPLES),
+        busco=expand(f"{ASSEMBLY_DIR}/{{sample}}/busco", sample=SCAN_SAMPLES),
+        script="scripts/candidate_gene_list.py",
+    output:
+        genes=f"{MODEL_DIR}/cross_strain/candidate_gene_list.tsv",
+        qc=f"{MODEL_DIR}/cross_strain/strain_qc.tsv",
+    params:
+        scans=lambda wc, input: " ".join(
+            f"--scan {STRAIN_ID.get(s, s)} {p}" for s, p in zip(SCAN_SAMPLES, input.scan)
+        ),
+        buscos=lambda wc, input: " ".join(
+            f"--busco {STRAIN_ID.get(s, s)} {p}" for s, p in zip(SCAN_SAMPLES, input.busco)
+        ),
+        min_busco=config.get("min_busco_complete", 90),
+        min_fraction=config.get("min_strain_fraction", 0.5),
+    conda:
+        "envs/cobra.yaml"
+    threads: 1
+    resources:
+        mem_mb=1000,
+        runtime="30m",
+        partition="medium",
+    log:
+        f"{LOGS_DIR}/cross_strain/candidate_gene_list.log",
+    shell:
+        """
+        mkdir -p $(dirname {output.genes}) $(dirname {log})
+        python {input.script} {params.scans} {params.buscos} \
+            --min-busco {params.min_busco} \
+            --min-fraction {params.min_fraction} \
+            --out {output.genes} \
+            --qc-out {output.qc} \
             > {log} 2>&1
         """
 
